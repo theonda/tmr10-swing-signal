@@ -76,6 +76,8 @@ def _score_one(ticker: str, name: str, daily: pd.DataFrame,
     session = session[session.index <= pd.Timestamp(now)]
     if session.empty:
         raise ValueError("本日5分足がまだ取得できません")
+    if now - session.index[-1].to_pydatetime() > pd.Timedelta(minutes=10):
+        raise ValueError("最新5分足が10分以上遅延。誤判定防止のため除外")
     typical = (session["High"] + session["Low"] + session["Close"]) / 3
     total_volume = session["Volume"].clip(lower=0)
     cum_volume = float(total_volume.sum())
