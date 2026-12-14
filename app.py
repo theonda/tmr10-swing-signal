@@ -68,6 +68,11 @@ st.write("**買い候補の基本条件**：三角保合いの終値上抜け＋
 st.caption("これらのシグナルは将来の株価上昇を保証するものではありません。")
 
 
+# Independent intraday scanner; does not modify existing swing/value-growth results.
+with st.expander('🎯 DAILY WINNER SCANNER（当日上昇候補）', expanded=False):
+    from daily_winner_scanner import render as render_daily_winner
+    render_daily_winner()
+
 # Standalone discovery module: preserves the existing SWING SIGNAL screen and state.
 with st.expander('🔎 割安成長株スクリーニング（中長期用）', expanded=False):
     from value_growth_screener import render as render_value_growth
