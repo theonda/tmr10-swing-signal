@@ -153,6 +153,42 @@ def _score_one(ticker: str, name: str, daily: pd.DataFrame,
         "根拠": " / ".join(k for k, v in gates.items() if v) or "必須条件未達",
     }
 
+def _score_preopen(ticker: str, name: str, daily: pd.DataFrame,
+                   topix_daily: pd.DataFrame, tmr_score,
+                   sector_strong: bool, catalyst_confirmed: bool) -> dict:
+    """Pre-open shortlist based only on the last completed daily bar."""
+    daily = daily.sort_index()
+    if len(daily) < 55 or len(topix_daily) < 6:
+        raise ValueError("事前判定に必要な確定日足が不足")
+    close = float(daily["Close"].iloc[-1])
+    prev_close = float(daily["Close"].iloc[-2])
+    ma20 = float(daily["Close"].tail(20).mean())
+    ma50 = float(daily["Close"].tail(50).mean())
+    avg_vol20 = float(daily["Volume"].iloc[-21:-1].mean())
+    vol_ratio = float(daily["Volume"].iloc[-1] / avg_vol20) if avg_vol20 else 0.0
+    stock_ret = float(close / daily["Close"].iloc[-6] - 1)
+    topix_ret = float(topix_daily["Close"].iloc[-1] / topix_daily["Close"].iloc[-6] - 1)
+    points = {
+        "TMR10": 20 if tmr_score is not None and float(tmr_score) >= 80 else 0,
+        "日足トレンド": 20 if close > ma20 > ma50 else (10 if close > ma20 else 0),
+        "TOPIX比相対強度": 15 if stock_ret > topix_ret else 0,
+        "前日出来高": 10 if vol_ratio >= 1.5 else (5 if vol_ratio >= 1.0 else 0),
+        "セクター": 10 if sector_strong else 0,
+        "材料": 10 if catalyst_confirmed else 0,
+        "前日陽線": 10 if close > prev_close else 0,
+        "20日高値接近": 5 if close >= float(daily["High"].tail(20).max()) * 0.98 else 0,
+    }
+    total = sum(points.values())
+    return {
+        "銘柄": name, "コード": ticker.replace(".T", ""),
+        "事前点": total, "前日終値": round(close, 1),
+        "前日出来高倍率": round(vol_ratio, 2),
+        "TMR10点": tmr_score if tmr_score is not None else "未入力",
+        "セクター強": bool(sector_strong), "材料確認": bool(catalyst_confirmed),
+        "判定": "事前監視候補" if total >= 60 else "監視外",
+    }
+
+
 def _market_environment_ok(now: datetime) -> bool:
     """Require TOPIX ETF to hold above its session VWAP and prior close."""
     daily = _flat_download("1306.T", "1mo", "1d")
@@ -196,9 +232,38 @@ def render():
     c1, c2 = st.columns(2)
     c1.metric("更新時刻", datetime.now(JST).strftime("%Y-%m-%d %H:%M JST"))
     now = datetime.now(JST)
+    if st.button("8:30 事前スキャン（前日確定データ）", key="daily_winner_preopen"):
+        rows, errors = [], []
+        try:
+            topix_daily = _flat_download("1306.T", "1mo", "1d")
+            for _, row in edited.iterrows():
+                ticker = row["コード"] + ".T"
+                try:
+                    daily = _flat_download(ticker, "6mo", "1d")
+                    score = row["TMR10点"]
+                    score = None if pd.isna(score) else float(score)
+                    rows.append(_score_preopen(
+                        ticker, row["銘柄"], daily, topix_daily, score,
+                        bool(row["セクター強"]), bool(row["材料確認"]),
+                    ))
+                except Exception as exc:
+                    errors.append(f"{row['銘柄']}: {exc}")
+            if rows:
+                pre = pd.DataFrame(rows)
+                pre["_rank"] = pre["判定"].map({"事前監視候補": 0, "監視外": 1})
+                pre = pre.sort_values(["_rank", "事前点"], ascending=[True, False]).drop(columns="_rank")
+                st.session_state["daily_winner_preopen_results"] = pre
+                st.write("上位5銘柄（寄り前の監視候補。買い判定ではありません）")
+                st.dataframe(pre.head(5), hide_index=True, use_container_width=True)
+            if errors:
+                st.warning("データ不足・判定除外：" + " / ".join(errors))
+        except Exception as exc:
+            st.error(f"事前スキャン停止：{exc}")
+    if "daily_winner_preopen_results" in st.session_state:
+        st.dataframe(st.session_state["daily_winner_preopen_results"], hide_index=True, use_container_width=True)
     if now.time() < datetime.strptime("09:15", "%H:%M").time():
-        st.info("9:15前です。寄り前の板情報は未取得のため、買い判定は行いません。")
-    if st.button("上昇候補をスキャン", type="primary", key="daily_winner_scan"):
+        st.info("9:15前です。寄り前の板・気配値は取得できないため、8:30結果は監視候補のみです。")
+    if st.button("9:15 本判定（5分足・VWAP）", type="primary", key="daily_winner_scan"):
         if now.time() < datetime.strptime("09:15", "%H:%M").time():
             st.warning("9:15以降に再実行してください。")
             return
