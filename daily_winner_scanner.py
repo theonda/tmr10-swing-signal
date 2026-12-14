@@ -50,7 +50,7 @@ def _jst_index(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _score_one(ticker: str, name: str, daily: pd.DataFrame,
                intraday: pd.DataFrame, tmr_score, sector_strong: bool,
-               catalyst_confirmed: bool, now: datetime) -> dict:
+               catalyst_confirmed: bool, market_ok: bool, now: datetime) -> dict:
     daily = daily.sort_index()
     if len(daily) < 55:
         raise ValueError("日足55本未満")
@@ -62,11 +62,12 @@ def _score_one(ticker: str, name: str, daily: pd.DataFrame,
     avg_vol20 = float(daily["Volume"].iloc[-21:-1].mean())
     prev_vol_ratio = float(prev["Volume"] / avg_vol20) if avg_vol20 else 0.0
 
-    trend_points = 20 if close > ma20 > ma50 else (10 if close > ma20 else 0)
-    volume_points = 10 if prev_vol_ratio >= 1.5 else (5 if prev_vol_ratio >= 1.0 else 0)
+    market_points = 10 if market_ok else 0
+    trend_points = 15 if close > ma20 > ma50 else (8 if close > ma20 else 0)
+    volume_points = 5 if prev_vol_ratio >= 1.5 else (3 if prev_vol_ratio >= 1.0 else 0)
     catalyst_points = 10 if catalyst_confirmed else 0
     sector_points = 10 if sector_strong else 0
-    tmr_points = 15 if tmr_score is not None and float(tmr_score) >= 80 else 0
+    tmr_points = 10 if tmr_score is not None and float(tmr_score) >= 80 else 0
 
     intraday = _jst_index(intraday).sort_index()
     today = now.date()
@@ -81,7 +82,7 @@ def _score_one(ticker: str, name: str, daily: pd.DataFrame,
     vwap = float((typical * total_volume).sum() / cum_volume) if cum_volume > 0 else float("nan")
     last_price = float(session["Close"].iloc[-1])
     vwap_ok = pd.notna(vwap) and last_price > vwap
-    vwap_points = 20 if vwap_ok else 0
+    vwap_points = 15 if vwap_ok else 0
 
     # Opening range is the first two completed 5-minute bars (09:00-09:10).
     opening = session.between_time("09:00", "09:09")
@@ -122,12 +123,13 @@ def _score_one(ticker: str, name: str, daily: pd.DataFrame,
         if len(topix) >= 6 and len(daily) >= 6:
             stock_ret = float(close / daily["Close"].iloc[-6] - 1)
             topix_ret = float(topix["Close"].iloc[-1] / topix["Close"].iloc[-6] - 1)
-            rs_points = 15 if stock_ret > topix_ret else 0
+            rs_points = 10 if stock_ret > topix_ret else 0
     except Exception:
         pass
 
-    total = trend_points + volume_points + catalyst_points + sector_points + tmr_points + vwap_points + breakout_points + relvol_points + rs_points
+    total = market_points + trend_points + volume_points + catalyst_points + sector_points + tmr_points + vwap_points + breakout_points + relvol_points + rs_points
     gates = {
+        "市場環境": bool(market_ok),
         "TMR10>=80": tmr_score is not None and float(tmr_score) >= 80,
         "セクター強": bool(sector_strong),
         "VWAP上": bool(vwap_ok),
@@ -145,10 +147,30 @@ def _score_one(ticker: str, name: str, daily: pd.DataFrame,
         "VWAP上": vwap_ok, "寄り付き高値突破": breakout_ok,
         "初動出来高倍率": round(volume_ratio_15m, 2) if volume_ratio_15m is not None else "データ不足",
         "前日出来高倍率": round(prev_vol_ratio, 2),
+        "市場環境": bool(market_ok),
         "TMR10点": tmr_score if tmr_score is not None else "未入力",
         "セクター強": bool(sector_strong), "材料確認": bool(catalyst_confirmed),
         "根拠": " / ".join(k for k, v in gates.items() if v) or "必須条件未達",
     }
+
+def _market_environment_ok(now: datetime) -> bool:
+    """Require TOPIX ETF to hold above its session VWAP and prior close."""
+    daily = _flat_download("1306.T", "1mo", "1d")
+    prior_close = float(daily["Close"].iloc[-2])
+    intraday = _jst_index(_flat_download("1306.T", "5d", "5m")).sort_index()
+    session = intraday[(intraday.index.date == now.date()) &
+                       (intraday.index.time >= datetime.strptime("09:00", "%H:%M").time())]
+    session = session[session.index <= pd.Timestamp(now)]
+    if session.empty:
+        raise ValueError("TOPIX連動ETFの本日5分足がありません")
+    typical = (session["High"] + session["Low"] + session["Close"]) / 3
+    volume = session["Volume"].clip(lower=0)
+    if float(volume.sum()) <= 0:
+        raise ValueError("TOPIX連動ETFの出来高データがありません")
+    vwap = float((typical * volume).sum() / volume.sum())
+    last_price = float(session["Close"].iloc[-1])
+    return last_price > vwap and last_price >= prior_close
+
 
 def render():
     st.subheader("DAILY WINNER SCANNER")
@@ -181,6 +203,12 @@ def render():
             st.warning("9:15以降に再実行してください。")
             return
         rows, errors = [], []
+        try:
+            market_ok = _market_environment_ok(now)
+        except Exception as exc:
+            st.error(f"市場環境データ不足のため全銘柄を判定停止：{exc}")
+            return
+        st.write(f"市場環境（TOPIX・VWAP/前日終値）：{'良好' if market_ok else '弱い'}")
         with st.spinner("日足・5分足・VWAP・TOPIX相対強度を確認中..."):
             for _, row in edited.iterrows():
                 ticker = row["コード"] + ".T"
@@ -191,15 +219,15 @@ def render():
                     score = None if pd.isna(score) else float(score)
                     result = _score_one(
                         ticker, row["銘柄"], daily, intraday, score,
-                        bool(row["セクター強"]), bool(row["材料確認"]), now,
+                        bool(row["セクター強"]), bool(row["材料確認"]), market_ok, now,
                     )
                     rows.append(result)
                 except Exception as exc:
                     errors.append(f"{row['銘柄']}: {exc}")
         if rows:
-            out = pd.DataFrame(rows).sort_values(
-                ["判定", "合計点"], ascending=[True, False]
-            )
+            out = pd.DataFrame(rows)
+            out["_rank"] = out["判定"].map({"買い候補": 0, "上昇監視": 1, "見送り": 2})
+            out = out.sort_values(["_rank", "合計点"], ascending=[True, False]).drop(columns="_rank")
             st.session_state["daily_winner_results"] = out
             st.dataframe(out, hide_index=True, use_container_width=True)
             picks = out[out["判定"] == "買い候補"]
@@ -210,4 +238,4 @@ def render():
             st.warning("データ不足・判定除外：" + " / ".join(errors))
     elif "daily_winner_results" in st.session_state:
         st.dataframe(st.session_state["daily_winner_results"], hide_index=True, use_container_width=True)
-    st.caption("買い候補には合計80点以上に加え、TMR10>=80・セクター強・VWAP上・寄り付き高値突破・初動出来高1.5倍以上を必須化。点数は確率ではなく条件充足度です。")
+    st.caption("配点は市場環境10・日足トレンド15・前日出来高5・材料10・セクター10・TMR10スコア10・VWAP15・寄り付き高値突破15・初動出来高10・TOPIX比相対強度10＝100点。買い候補は80点以上かつ全必須条件通過。点数は上昇確率ではありません。")
