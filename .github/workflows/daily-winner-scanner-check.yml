@@ -1,0 +1,29 @@
+name: Daily Winner Scanner syntax check
+
+on:
+  pull_request:
+    paths:
+      - "daily_winner_scanner.py"
+      - "app.py"
+      - "requirements.txt"
+      - ".github/workflows/daily-winner-scanner-check.yml"
+  push:
+    branches:
+      - "feature/daily-winner-scanner"
+    paths:
+      - "daily_winner_scanner.py"
+      - "app.py"
+      - "requirements.txt"
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install application dependencies
+        run: pip install -r requirements.txt
+      - name: Compile Python modules
+        run: python -m py_compile app.py scanner.py daily_winner_scanner.py value_growth_screener.py
